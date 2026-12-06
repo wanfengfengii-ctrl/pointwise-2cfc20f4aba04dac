@@ -75,10 +75,16 @@ def _selection_form(current):
 </fieldset></form>'''
 
 
-def render_preview(current, *, review_required=False):
-    state = 'review' if review_required and current.effect is not None else current.state
+def render_preview(current, *, review_required=False, inquiry=False, panel=''):
+    state = 'inquiry' if inquiry else ('review' if review_required and current.effect is not None else current.state)
     if state == 'conflict':
         explanation = '<p>定位矛盾。当前实读无法同时成立。</p>'
+    elif state == 'inquiry':
+        effect = current.effect
+        cell = effect.paper_cell
+        ink = '着色' if effect.inked else '该层此格无墨'
+        explanation = (f'<p>压台失答，结果待查。已保留原选，可凭同号同参表单重开续办。</p>'
+                       f'<p id="paper-effect">纸面 ({cell.x}, {cell.y}) · {escape(effect.layer)} · {ink}</p>')
     elif current.effect is None:
         explanation = '<p>待定位。当前实读还不能确定该选择的纸面效果。</p>'
     else:
@@ -90,4 +96,4 @@ def render_preview(current, *, review_required=False):
     button = render_confirmation_form(current.form, ready=current.effect is not None) if current.form else ''
     return page('套色试压', f'''<main data-state="{state}"><h1>套色试压</h1>
 <p>试装 {current.fit_id} · 冻结版 {current.edition.edition_id}</p>{_selection_form(current)}
-{explanation}{button}</main>''')
+{explanation}{button}</main>{panel}''')

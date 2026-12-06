@@ -4,7 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from press.rig import PressReading, PressRig, PressUnavailable, RigControls, StaleChannel
+from fitting.observations import MarkReading
+from fitting.session import open_fit, read_marks
+from plates.edition import freeze, parse_layout
+from plates.layout import Cell
 from workbench.http import _demo, connect_database, initialize_database, serve
+from workbench.paper import run_paper_demo
 from workbench.samples import initialize_samples
 
 
@@ -99,9 +104,30 @@ def main():
         from check_project import main as check_project
         return check_project()
     if args.command == "demo":
-        with closing(connect_database(":memory:")) as db:
-            initialize_database(db)
-            _demo(db)
+        with TemporaryDirectory() as folder:
+            db_path = Path(folder) / "workshop.sqlite3"
+            with closing(connect_database(db_path)) as db:
+                initialize_database(db)
+                initialize_samples(db)
+                edition = freeze(
+                    db, *parse_layout({
+                        "size": 3,
+                        "layers": {"red": [[0, 0]], "blue": [[0, 0]]},
+                        "marks": [{"cell": [0, 0], "code": "梨"}, {"cell": [2, 2], "code": "月"}],
+                    }))
+                fit = open_fit(db, edition.edition_id)
+                read_marks(db, fit.fit_id, MarkReading(Cell(0, 0), "梨"))
+                paper_fit = fit.fit_id
+            rig_path = Path(f"{db_path}.press")
+            rig, controls = PressRig(rig_path), RigControls(rig_path)
+            with closing(connect_database(db_path)) as db:
+                _, signoff = run_paper_demo(db, rig, controls, paper_fit)
+            strokes = controls.physical_strokes()
+            print(f"外接压台纸签件 {signoff['signoff_id']}：实压 {len(signoff['actions'])} 笔，"
+                  f"放向 {signoff['orientation']}，实际冲程 {strokes}。")
+            print("蓝层空格无墨也计入动作；失答续办同号同参，整纸仅红有着色，蓝层仍缺左上。")
+            with closing(connect_database(db_path)) as db:
+                _demo(db)
     return 0
 
 

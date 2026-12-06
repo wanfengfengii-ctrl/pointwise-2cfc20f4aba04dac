@@ -15,12 +15,16 @@ from plates.layout import Cell, InvalidLayout
 from plates.templates import create_template_tables, get_template, save_template
 from press.ledger import create_press_tables
 from press.receipt import get_receipt
+from press.rig import PressRig
 from press.strike import StrikeConflict
 from review.archive import get_review_packet
 from review.signoff import ReviewRejected, accept_impression, create_signoff_tables
 from workbench.choices import Choice
 from workbench.confirmation import confirm
 from workbench.forms import create_form_tables, parse_choice_form, parse_confirmation_form, positive_identifier, single_fields
+from workbench.paper import (confirm_paper, create_paper_tables, edition_fit_id,
+                             get_paper_for_fit, get_paper_signoff, guard_legacy_review, paper_panel,
+                             register_paper, review_paper)
 from workbench.samples import initialize_samples
 from workbench.view import page, preview, render_preview
 
@@ -40,6 +44,7 @@ def initialize_database(db):
         create_form_tables(db)
         create_press_tables(db)
         create_signoff_tables(db)
+        create_paper_tables(db)
 
 
 def _required(value, description):
@@ -67,10 +72,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def _html(self, content):
         self._send(200, content, 'text/html')
 
+    def _html_status(self, status, content):
+        self._send(status, content, 'text/html')
+
+    def _rig(self):
+        return PressRig(f'{self.server.database_path}.press')
+
+    def _empty_form(self):
+        body = self._body('application/x-www-form-urlencoded')
+        fields = single_fields(body)
+        if fields:
+            raise InvalidLayout('该表单不接受字段')
+
     def _body(self, media_type):
         if self.headers.get_content_type() != media_type:
             raise InvalidLayout(f'请求须使用 {media_type}')
-        length = self.headers.get('Content-Length', '')
+        length = self.headers.get('Content-Length', '0')
         if not length.isascii() or not length.isdecimal() or len(length) > 6 or int(length) > 65536:
             raise InvalidLayout('请求长度无效')
         raw = self.rfile.read(int(length))
@@ -127,13 +144,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 fields = single_fields(query)
                 fit_id = positive_identifier(fields.get('fit_id'), '试装号')
                 choice = parse_choice_form(fields) if {'x', 'y', 'layer'} & fields.keys() else None
-                self._html(render_preview(preview(db, fit_id, choice)))
+                self._html(render_preview(preview(db, fit_id, choice), panel=paper_panel(db, fit_id)))
             case ['receipts', press_id]:
                 item = get_receipt(db, positive_identifier(press_id, '压印号'))
                 self._json(200, _required(item, '无正式回执').payload())
             case ['reviews', signoff_id]:
                 item = get_review_packet(db, positive_identifier(signoff_id, '核收号'))
                 self._json(200, _required(item, '无签存核收件').payload())
+            case ['paper-reviews', signoff_id]:
+                item = get_paper_signoff(db, positive_identifier(signoff_id, '签件号'))
+                self._json(200, _required(item, '无整纸签件'))
             case _:
                 raise KeyError('未知工作台入口')
 
@@ -157,10 +177,39 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._json(201, open_fit(db, edition_id).payload())
             case ['fits', fit_id, 'readings']:
                 fit_id = positive_identifier(fit_id, '试装号')
+                if get_paper_for_fit(db, fit_id) is not None:
+                    raise StrikeConflict('外接压台纸登记后固定版和放向，拒收追加实读')
                 self._json(201, read_marks(db, fit_id, reading_from_payload(self._object())).payload())
+            case ['fits', fit_id, 'press-paper']:
+                fit_id = positive_identifier(fit_id, '试装号')
+                self._empty_form()
+                registered = register_paper(db, fit_id, self._rig())
+                content = page('外接压台纸已登记', f'''<main data-state="registered"><h1>外接压台纸已登记</h1>
+<p>试装 {registered.fit_id} · 放向 {registered.orientation.value}</p>
+<p><a href="/workbench?fit_id={registered.fit_id}">回到该试装工作页</a></p></main>''')
+                self._html_status(201, content)
+            case ['fits', fit_id, 'paper-review']:
+                fit_id = positive_identifier(fit_id, '试装号')
+                self._empty_form()
+                result = review_paper(db, fit_id)
+                if result.state == 'pending':
+                    content = page('整纸核收待查', '<main data-state="inquiry"><h1>尚有待查指令</h1>'
+                                   f'<p>试装 {fit_id} 仍有待查实压，暂不能签存。</p>'
+                                   f'<p><a href="/workbench?fit_id={fit_id}">回到该试装工作页</a></p></main>')
+                    self._html_status(202, content)
+                    return
+                payload = result.payload
+                content = page('整纸签存完成', f'''<main data-state="signed"><h1>整纸签存完成</h1>
+<p>签件号 <span id="signoff-id">{payload['signoff_id']}</span></p>
+<p><a href="/paper-reviews/{payload['signoff_id']}">查阅整纸签件</a></p></main>''')
+                self._html_status(201, content)
             case ['confirm']:
                 fields = single_fields(self._body('application/x-www-form-urlencoded'))
-                result = confirm(db, parse_confirmation_form(fields))
+                form = parse_confirmation_form(fields)
+                if get_paper_for_fit(db, form.fit_id) is not None:
+                    self._answer_paper_confirm(db, form)
+                    return
+                result = confirm(db, form)
                 if result.receipt is None:
                     self._html(render_preview(result.preview, review_required=result.state == 'review'))
                     return
@@ -174,9 +223,32 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 data = self._object()
                 edition_id = positive_identifier(data.get('edition_id'), '版号')
                 press_id = positive_identifier(data.get('press_id'), '压印号')
+                impression = db.execute('SELECT fit_id FROM impressions WHERE press_id = ?', (press_id,)).fetchone()
+                if impression is None:
+                    guard_legacy_review(db, edition_fit_id(db, edition_id))
+                else:
+                    guard_legacy_review(db, impression[0])
                 self._json(201, accept_impression(db, edition_id, press_id).payload())
             case _:
                 raise KeyError('未知工作台入口')
+
+    def _answer_paper_confirm(self, db, form):
+        result = confirm_paper(db, form, self._rig())
+        if result.state == 'accepted':
+            result_ink = result.receipt.impression
+            cell = result_ink.paper_cell
+            self._html(page('压印成功', f'''<main data-state="accepted"><h1>压印成功</h1>
+<p>压印号 <span id="press-id">{result_ink.press_id}</span></p>
+<p>纸面 ({cell.x}, {cell.y}) · {escape(result_ink.layer)}</p>
+<p><a href="/receipts/{result_ink.press_id}">读取正式回执</a></p></main>'''))
+            return
+        inquiry = result.state == 'inquiry'
+        content = render_preview(result.preview, review_required=result.state == 'review',
+                                 inquiry=inquiry, panel=paper_panel(db, form.fit_id))
+        if inquiry:
+            self._html_status(202, content)
+        else:
+            self._html(content)
 
 
 class WorkbenchServer(ThreadingHTTPServer):

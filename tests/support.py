@@ -91,6 +91,9 @@ class Browser:
     def submit(self, fields):
         return self.request('POST', '/confirm', urlencode(fields).encode('ascii'), 'application/x-www-form-urlencoded')
 
+    def submit_empty(self, path):
+        return self.request('POST', path, b'', 'application/x-www-form-urlencoded')
+
 
 @contextmanager
 def running_workbench(path):
