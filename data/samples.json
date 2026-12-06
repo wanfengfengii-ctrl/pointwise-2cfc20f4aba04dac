@@ -1,0 +1,14 @@
+{
+  "daily": {
+    "name": "日常两色样版",
+    "size": 3,
+    "layers": {"red": [[0, 0]], "blue": [[0, 0]]},
+    "marks": [{"cell": [0, 0], "code": "梨"}, {"cell": [2, 2], "code": "月"}]
+  },
+  "ambiguous": {
+    "name": "同形定位教学版",
+    "size": 3,
+    "layers": {"red": [[0, 0], [1, 1], [2, 2]], "blue": [[1, 1], [0, 2]]},
+    "marks": [{"cell": [0, 0], "code": "梅"}, {"cell": [2, 2], "code": "梅"}]
+  }
+}
